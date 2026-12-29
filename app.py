@@ -1,22 +1,40 @@
+import re
 import streamlit as st
 import yfinance as yf
+import akshare as ak
 import pandas as pd
 import plotly.graph_objects as go
 
 # 网页基础设置
-st.set_page_config(page_title="股票历史估值分位查询 (PE & EV/EBITDA)", layout="wide")
-st.title("📈 股票历史估值分位查询：PE & EV/EBITDA")
-st.caption("数据来源：Yahoo Finance | 支持美股（如 AAPL、GOOG、MSFT）及港股（如 0700.HK）")
+st.set_page_config(page_title="股票历史估值分位查询 (A股 / 美股 / 港股)", layout="wide")
+st.title("📈 股票历史估值分位查询")
+st.caption("支持 A 股（6位代码，如 600519）、美股（如 AAPL、GOOG）及港股（如 0700.HK）")
 
 # 侧边栏：用户输入
 with st.sidebar:
-    ticker_input = st.text_input("输入股票代码", value="AAPL").strip().upper()
-    years = st.slider("回溯年限（年）", min_value=1, max_value=5, value=3)
+    ticker_input = st.text_input("输入股票代码", value="600519").strip().upper()
+    years = st.slider("回溯年限（年）", min_value=1, max_value=10, value=5)
     run_btn = st.button("开始查询", type="primary")
+    st.markdown("---")
+    st.markdown(
+        "**代码格式示例：**\n"
+        "- A 股：`600519`、`000858`、`300750`\n"
+        "- 美股：`AAPL`、`GOOG`、`MSFT`\n"
+        "- 港股：`0700.HK`、`9988.HK`"
+    )
+
+
+def parse_a_share_code(symbol):
+    """判断是否为 A 股代码，若是则返回纯 6 位数字代码，否则返回 None"""
+    clean = re.sub(r"^(SH|SZ|BJ)", "", symbol)
+    clean = re.sub(r"\.(SS|SH|SZ|BJ)$", "", clean)
+    if re.fullmatch(r"\d{6}", clean):
+        return clean
+    return None
 
 
 def extract_series(df, candidate_keys):
-    """从财报 DataFrame 中提取第一个存在的字段，并统一为纳秒级时间索引"""
+    """从 yfinance 财报中提取字段并统一为纳秒级时间索引"""
     if df is None or df.empty:
         return None
     for key in candidate_keys:
@@ -30,10 +48,40 @@ def extract_series(df, candidate_keys):
 
 
 @st.cache_data(ttl=3600)
-def get_valuation_data(symbol, period_years):
+def get_a_share_valuation(code, period_years):
+    """通过 AkShare 百度股市通接口获取 A 股历史 PE(TTM) 与 PB"""
+    cutoff = pd.Timestamp.now().normalize() - pd.DateOffset(years=period_years)
+
+    def fetch_baidu_metric(indicator_name, col_name, max_val):
+        try:
+            df = ak.stock_zh_valuation_baidu(symbol=code, indicator=indicator_name, period="全部")
+        except Exception as e:
+            return None, f"AkShare 拉取 A 股 {indicator_name} 失败（可能受海外网络波动或接口限流影响）：{e}"
+
+        if df is None or df.empty or "date" not in df.columns or "value" not in df.columns:
+            return None, f"未获取到 {code} 的 {indicator_name} 历史数据，请检查代码是否正确。"
+
+        df = df[["date", "value"]].copy()
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        df[col_name] = pd.to_numeric(df["value"], errors="coerce")
+        df = df.dropna(subset=["date", col_name]).set_index("date").sort_index()
+        df = df[df.index >= cutoff]
+        df = df[(df[col_name] > 0) & (df[col_name] < max_val)]
+
+        if df.empty:
+            return None, f"该时间段内 {code} 持续亏损或 {indicator_name} 数据异常。"
+        return df[[col_name]], None
+
+    pe_df, pe_err = fetch_baidu_metric("市盈率(TTM)", "PE", 300)
+    pb_df, pb_err = fetch_baidu_metric("市净率", "PB", 100)
+    return pe_df, pb_df, pe_err, pb_err
+
+
+@st.cache_data(ttl=3600)
+def get_global_valuation(symbol, period_years):
+    """通过 Yahoo Finance 获取美股/港股历史 PE(TTM) 与 EV/EBITDA"""
     stock = yf.Ticker(symbol)
 
-    # 1. 获取历史每日收盘价
     hist = stock.history(period=f"{period_years}y")
     if hist.empty:
         return None, None, "未找到该股票的历史行情，请检查代码是否正确。", None
@@ -45,7 +93,7 @@ def get_valuation_data(symbol, period_years):
     q_fin = stock.quarterly_income_stmt
     q_bs = stock.quarterly_balance_sheet
 
-    # ==================== 模块 A：计算历史 PE (TTM) ====================
+    # 模块 A：计算历史 PE (TTM)
     pe_df, pe_err = None, None
     eps_s = extract_series(q_fin, ["Diluted EPS", "Basic EPS"])
     if eps_s is None:
@@ -69,7 +117,7 @@ def get_valuation_data(symbol, period_years):
             else:
                 pe_df = merged_pe
 
-    # ==================== 模块 B：计算历史 EV/EBITDA (TTM) ====================
+    # 模块 B：计算历史 EV/EBITDA (TTM)
     ev_df, ev_err = None, None
     ebitda_s = extract_series(q_fin, ["EBITDA", "Normalized EBITDA"])
     shares_s = extract_series(q_bs, ["Ordinary Shares Number", "Share Issued"])
@@ -77,7 +125,7 @@ def get_valuation_data(symbol, period_years):
         shares_s = extract_series(q_fin, ["Diluted Average Shares", "Basic Average Shares"])
 
     if ebitda_s is None:
-        ev_err = "财报中缺少 EBITDA 字段（银行、保险等金融股通常不适用 EV/EBITDA）。"
+        ev_err = "财报中缺少 EBITDA 字段（金融股通常不适用 EV/EBITDA）。"
     elif shares_s is None:
         ev_err = "财报中缺少总股本数据，无法估算历史企业价值 (EV)。"
     else:
@@ -85,19 +133,14 @@ def get_valuation_data(symbol, period_years):
         if ebitda_ttm.empty:
             ev_err = "可用季度 EBITDA 不足 4 个季度，无法计算滚动 EV/EBITDA。"
         else:
-            # 提取总债务与现金（若缺失则按 0 处理）
             debt_s = extract_series(q_bs, ["Total Debt", "Long Term Debt And Capital Lease Obligation"])
             cash_s = extract_series(
                 q_bs,
                 ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"]
             )
 
-            # 组装季度基础数据表
             fund_df = pd.concat(
-                [
-                    ebitda_ttm.rename("EBITDA_TTM"),
-                    shares_s.rename("Shares"),
-                ],
+                [ebitda_ttm.rename("EBITDA_TTM"), shares_s.rename("Shares")],
                 axis=1
             ).sort_index().ffill()
 
@@ -123,7 +166,6 @@ def get_valuation_data(symbol, period_years):
                 direction="backward"
             ).dropna()
 
-            # 每日企业价值 EV = 每日市值 + 总债务 - 现金及等价物
             merged_ev["EV"] = merged_ev["Close"] * merged_ev["Shares"] + merged_ev["Debt"] - merged_ev["Cash"]
             merged_ev["EV_EBITDA"] = merged_ev["EV"] / merged_ev["EBITDA_TTM"]
             merged_ev = merged_ev[(merged_ev["EV_EBITDA"] > 0) & (merged_ev["EV_EBITDA"] < 150)]
@@ -171,8 +213,20 @@ def plot_valuation_chart(df, col_name, title, y_label, line_color):
 
 # 主界面渲染
 if ticker_input:
-    with st.spinner(f"正在拉取 {ticker_input} 的历史行情与财报数据..."):
-        pe_df, ev_df, pe_err, ev_err = get_valuation_data(ticker_input, years)
+    a_code = parse_a_share_code(ticker_input)
+
+    if a_code:
+        # A 股模式 (AkShare)
+        with st.spinner(f"正在通过 AkShare 拉取 A 股 {a_code} 近 {years} 年估值数据..."):
+            pe_df, second_df, pe_err, second_err = get_a_share_valuation(a_code, years)
+        second_col, second_name, second_tab = "PB", "市净率 (PB)", "📘 市净率 (PB)"
+        display_code = f"A股 {a_code}"
+    else:
+        # 美股 / 港股模式 (Yahoo Finance)
+        with st.spinner(f"正在通过 Yahoo Finance 拉取 {ticker_input} 历史行情与财报数据..."):
+            pe_df, second_df, pe_err, second_err = get_global_valuation(ticker_input, years)
+        second_col, second_name, second_tab = "EV_EBITDA", "EV/EBITDA", "🏢 企业倍数 (EV/EBITDA)"
+        display_code = ticker_input
 
     # 顶部核心指标总览（4 列并排）
     col1, col2, col3, col4 = st.columns(4)
@@ -186,17 +240,17 @@ if ticker_input:
         col1.metric("当前 PE (TTM)", "N/A")
         col2.metric("PE 历史分位", "N/A")
 
-    if ev_df is not None:
-        cur_ev = ev_df["EV_EBITDA"].iloc[-1]
-        pct_ev = (ev_df["EV_EBITDA"] < cur_ev).mean() * 100
-        col3.metric("当前 EV/EBITDA", f"{cur_ev:.2f}")
-        col4.metric("EV/EBITDA 历史分位", f"{pct_ev:.1f}%", get_status_label(pct_ev).split("（")[0])
+    if second_df is not None:
+        cur_sec = second_df[second_col].iloc[-1]
+        pct_sec = (second_df[second_col] < cur_sec).mean() * 100
+        col3.metric(f"当前 {second_name}", f"{cur_sec:.2f}")
+        col4.metric(f"{second_name} 历史分位", f"{pct_sec:.1f}%", get_status_label(pct_sec).split("（")[0])
     else:
-        col3.metric("当前 EV/EBITDA", "N/A")
-        col4.metric("EV/EBITDA 历史分位", "N/A")
+        col3.metric(f"当前 {second_name}", "N/A")
+        col4.metric(f"{second_name} 历史分位", "N/A")
 
     # 双标签页展示详细曲线
-    tab1, tab2 = st.tabs(["📊 市盈率 (PE TTM)", "🏢 企业倍数 (EV/EBITDA)"])
+    tab1, tab2 = st.tabs(["📊 市盈率 (PE TTM)", second_tab])
 
     with tab1:
         if pe_err:
@@ -204,24 +258,24 @@ if ticker_input:
         else:
             p50_pe = pe_df["PE"].quantile(0.50)
             st.info(
-                f"**PE 结论**：{ticker_input} 当前市盈率为 **{cur_pe:.2f}**（中位数 {p50_pe:.2f}），"
+                f"**PE 结论**：{display_code} 当前市盈率为 **{cur_pe:.2f}**（中位数 {p50_pe:.2f}），"
                 f"高于统计区间内 **{pct_pe:.1f}%** 的交易日，处于 {get_status_label(pct_pe)}。"
             )
             fig_pe = plot_valuation_chart(
-                pe_df, "PE", f"{ticker_input} 历史市盈率 (PE TTM) 走势", "PE (TTM)", "#1a73e8"
+                pe_df, "PE", f"{display_code} 历史市盈率 (PE TTM) 走势", "PE (TTM)", "#1a73e8"
             )
             st.plotly_chart(fig_pe, use_container_width=True)
 
     with tab2:
-        if ev_err:
-            st.warning(ev_err)
+        if second_err:
+            st.warning(second_err)
         else:
-            p50_ev = ev_df["EV_EBITDA"].quantile(0.50)
+            p50_sec = second_df[second_col].quantile(0.50)
             st.info(
-                f"**EV/EBITDA 结论**：{ticker_input} 当前企业倍数为 **{cur_ev:.2f}**（中位数 {p50_ev:.2f}），"
-                f"高于统计区间内 **{pct_ev:.1f}%** 的交易日，处于 {get_status_label(pct_ev)}。"
+                f"**{second_name} 结论**：{display_code} 当前 {second_name} 为 **{cur_sec:.2f}**（中位数 {p50_sec:.2f}），"
+                f"高于统计区间内 **{pct_sec:.1f}%** 的交易日，处于 {get_status_label(pct_sec)}。"
             )
-            fig_ev = plot_valuation_chart(
-                ev_df, "EV_EBITDA", f"{ticker_input} 历史企业倍数 (EV/EBITDA) 走势", "EV/EBITDA", "#0f9d58"
+            fig_sec = plot_valuation_chart(
+                second_df, second_col, f"{display_code} 历史 {second_name} 走势", second_name, "#0f9d58"
             )
-            st.plotly_chart(fig_ev, use_container_width=True)
+            st.plotly_chart(fig_sec, use_container_width=True)
