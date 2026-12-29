@@ -18,13 +18,14 @@ with st.sidebar:
 def get_pe_data(symbol, period_years):
     stock = yf.Ticker(symbol)
     
-    # 1. 获取历史每日收盘价
+    # 1. 获取历史每日收盘价并统一日期格式
     hist = stock.history(period=f"{period_years}y")
     if hist.empty:
         return None, "未找到该股票的历史行情，请检查代码是否正确。"
     
-    hist.index = hist.index.tz_localize(None)
     price_df = hist[["Close"]].copy()
+    price_df.index = pd.to_datetime(price_df.index).tz_localize(None).astype("datetime64[ns]")
+    price_df = price_df[~price_df.index.duplicated(keep="last")].sort_index()
     
     # 2. 获取季度利润表中的每股收益 (EPS)
     q_fin = stock.quarterly_income_stmt
@@ -40,19 +41,20 @@ def get_pe_data(symbol, period_years):
     if eps_row is None:
         return None, "财报中缺少 EPS 字段，暂无法计算历史 PE。"
     
-    # 3. 计算滚动四个季度之和 (EPS TTM)
-    eps_df = eps_row.dropna().sort_index()
-    eps_df.index = pd.to_datetime(eps_df.index).tz_localize(None)
-    eps_ttm = eps_df.rolling(window=4).sum().dropna()
+    # 3. 计算滚动四个季度之和 (EPS TTM) 并统一日期格式
+    eps_df = pd.to_numeric(eps_row, errors="coerce").dropna()
+    eps_df.index = pd.to_datetime(eps_df.index).tz_localize(None).astype("datetime64[ns]")
+    eps_df = eps_df[~eps_df.index.duplicated(keep="last")].sort_index()
     
+    eps_ttm = eps_df.rolling(window=4).sum().dropna()
     if eps_ttm.empty:
         return None, "可用季度财报不足 4 个季度，无法计算滚动市盈率。"
     
-    # 4. 将季度 EPS TTM 匹配到每日股价上（按财报日期向后填充）
+    # 4. 按统一后的日期精度向后匹配
     eps_ttm_df = eps_ttm.to_frame(name="EPS_TTM")
     merged = pd.merge_asof(
-        price_df.sort_index(),
-        eps_ttm_df.sort_index(),
+        price_df,
+        eps_ttm_df,
         left_index=True,
         right_index=True,
         direction="backward"
@@ -81,7 +83,6 @@ if ticker_input:
         p50 = df["PE"].quantile(0.50)
         p80 = df["PE"].quantile(0.80)
         
-        # 判断估值区间
         if percentile <= 20:
             status = "🟢 低估区间（历史底部 20% 以内）"
         elif percentile >= 80:
@@ -89,7 +90,6 @@ if ticker_input:
         else:
             status = "🟡 合理区间"
             
-        # 顶部核心指标卡片
         col1, col2, col3, col4 = st.columns(4)
         col1.metric("当前 PE (TTM)", f"{current_pe:.2f}")
         col2.metric("历史分位数", f"{percentile:.1f}%")
@@ -98,7 +98,6 @@ if ticker_input:
         
         st.info(f"**估值结论**：{ticker_input} 当前市盈率为 **{current_pe:.2f}**，高于过去 {years} 年中 **{percentile:.1f}%** 的交易日，处于 {status}。")
         
-        # 绘制交互式 PE 曲线图
         fig = go.Figure()
         fig.add_trace(go.Scatter(
             x=df.index, y=df["PE"],
@@ -106,7 +105,6 @@ if ticker_input:
             line=dict(color="#1a73e8", width=2)
         ))
         
-        # 添加 20% / 50% / 80% 参考线
         fig.add_hline(y=p20, line_dash="dash", line_color="green", annotation_text=f"20% 低估线 ({p20:.1f})")
         fig.add_hline(y=p50, line_dash="dash", line_color="gray", annotation_text=f"50% 中位线 ({p50:.1f})")
         fig.add_hline(y=p80, line_dash="dash", line_color="red", annotation_text=f"80% 高估线 ({p80:.1f})")
