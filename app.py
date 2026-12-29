@@ -7,14 +7,12 @@ import plotly.graph_objects as go
 
 # 网页基础设置
 st.set_page_config(page_title="股票历史估值分位查询 (A股 / 美股 / 港股)", layout="wide")
-st.title("📈 股票历史估值分位查询")
+st.title("📈 股票历史估值分位查询与批量扫描")
 st.caption("支持 A 股（6位代码，如 600519）、美股（如 AAPL、GOOG）及港股（如 0700.HK）")
 
-# 侧边栏：用户输入
+# 侧边栏：全局回溯年限设置
 with st.sidebar:
-    ticker_input = st.text_input("输入股票代码", value="600519").strip().upper()
-    years = st.slider("回溯年限（年）", min_value=1, max_value=10, value=5)
-    run_btn = st.button("开始查询", type="primary")
+    years = st.slider("全局回溯年限（年）", min_value=1, max_value=10, value=5)
     st.markdown("---")
     st.markdown(
         "**代码格式示例：**\n"
@@ -56,10 +54,10 @@ def get_a_share_valuation(code, period_years):
         try:
             df = ak.stock_zh_valuation_baidu(symbol=code, indicator=indicator_name, period="全部")
         except Exception as e:
-            return None, f"AkShare 拉取 A 股 {indicator_name} 失败（可能受海外网络波动或接口限流影响）：{e}"
+            return None, f"AkShare 拉取失败：{e}"
 
         if df is None or df.empty or "date" not in df.columns or "value" not in df.columns:
-            return None, f"未获取到 {code} 的 {indicator_name} 历史数据，请检查代码是否正确。"
+            return None, f"未获取到 {code} 的 {indicator_name} 数据"
 
         df = df[["date", "value"]].copy()
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
@@ -69,7 +67,7 @@ def get_a_share_valuation(code, period_years):
         df = df[(df[col_name] > 0) & (df[col_name] < max_val)]
 
         if df.empty:
-            return None, f"该时间段内 {code} 持续亏损或 {indicator_name} 数据异常。"
+            return None, f"区间内持续亏损或 {indicator_name} 异常"
         return df[[col_name]], None
 
     pe_df, pe_err = fetch_baidu_metric("市盈率(TTM)", "PE", 300)
@@ -80,11 +78,14 @@ def get_a_share_valuation(code, period_years):
 @st.cache_data(ttl=3600)
 def get_global_valuation(symbol, period_years):
     """通过 Yahoo Finance 获取美股/港股历史 PE(TTM) 与 EV/EBITDA"""
-    stock = yf.Ticker(symbol)
+    try:
+        stock = yf.Ticker(symbol)
+        hist = stock.history(period=f"{period_years}y")
+    except Exception as e:
+        return None, None, f"行情拉取失败：{e}", None
 
-    hist = stock.history(period=f"{period_years}y")
     if hist.empty:
-        return None, None, "未找到该股票的历史行情，请检查代码是否正确。", None
+        return None, None, "未找到历史行情，请检查代码", None
 
     price_df = hist[["Close"]].copy()
     price_df.index = pd.to_datetime(price_df.index).tz_localize(None).astype("datetime64[ns]")
@@ -97,11 +98,11 @@ def get_global_valuation(symbol, period_years):
     pe_df, pe_err = None, None
     eps_s = extract_series(q_fin, ["Diluted EPS", "Basic EPS"])
     if eps_s is None:
-        pe_err = "财报中缺少 EPS 字段，暂无法计算历史 PE。"
+        pe_err = "财报缺少 EPS 字段"
     else:
         eps_ttm = eps_s.rolling(window=4).sum().dropna()
         if eps_ttm.empty:
-            pe_err = "可用季度 EPS 不足 4 个季度，无法计算滚动市盈率。"
+            pe_err = "季度 EPS 不足 4 个季度"
         else:
             merged_pe = pd.merge_asof(
                 price_df,
@@ -113,7 +114,7 @@ def get_global_valuation(symbol, period_years):
             merged_pe["PE"] = merged_pe["Close"] / merged_pe["EPS_TTM"]
             merged_pe = merged_pe[(merged_pe["PE"] > 0) & (merged_pe["PE"] < 200)]
             if merged_pe.empty:
-                pe_err = "该时间段内公司持续亏损或 PE 数据异常。"
+                pe_err = "区间内持续亏损或 PE 异常"
             else:
                 pe_df = merged_pe
 
@@ -125,13 +126,13 @@ def get_global_valuation(symbol, period_years):
         shares_s = extract_series(q_fin, ["Diluted Average Shares", "Basic Average Shares"])
 
     if ebitda_s is None:
-        ev_err = "财报中缺少 EBITDA 字段（金融股通常不适用 EV/EBITDA）。"
+        ev_err = "缺少 EBITDA（金融股通常不适用）"
     elif shares_s is None:
-        ev_err = "财报中缺少总股本数据，无法估算历史企业价值 (EV)。"
+        ev_err = "缺少总股本数据"
     else:
         ebitda_ttm = ebitda_s.rolling(window=4).sum().dropna()
         if ebitda_ttm.empty:
-            ev_err = "可用季度 EBITDA 不足 4 个季度，无法计算滚动 EV/EBITDA。"
+            ev_err = "季度 EBITDA 不足 4 个季度"
         else:
             debt_s = extract_series(q_bs, ["Total Debt", "Long Term Debt And Capital Lease Obligation"])
             cash_s = extract_series(
@@ -171,7 +172,7 @@ def get_global_valuation(symbol, period_years):
             merged_ev = merged_ev[(merged_ev["EV_EBITDA"] > 0) & (merged_ev["EV_EBITDA"] < 150)]
 
             if merged_ev.empty:
-                ev_err = "该时间段内 EBITDA 为负或 EV/EBITDA 数据异常。"
+                ev_err = "EBITDA 为负或 EV/EBITDA 异常"
             else:
                 ev_df = merged_ev
 
@@ -211,71 +212,162 @@ def plot_valuation_chart(df, col_name, title, y_label, line_color):
     return fig
 
 
-# 主界面渲染
-if ticker_input:
-    a_code = parse_a_share_code(ticker_input)
+# 顶部主模式切换
+mode_single, mode_batch = st.tabs(["🔍 单股深度查询", "📋 自选股池批量扫描"])
 
-    if a_code:
-        # A 股模式 (AkShare)
-        with st.spinner(f"正在通过 AkShare 拉取 A 股 {a_code} 近 {years} 年估值数据..."):
-            pe_df, second_df, pe_err, second_err = get_a_share_valuation(a_code, years)
-        second_col, second_name, second_tab = "PB", "市净率 (PB)", "📘 市净率 (PB)"
-        display_code = f"A股 {a_code}"
-    else:
-        # 美股 / 港股模式 (Yahoo Finance)
-        with st.spinner(f"正在通过 Yahoo Finance 拉取 {ticker_input} 历史行情与财报数据..."):
-            pe_df, second_df, pe_err, second_err = get_global_valuation(ticker_input, years)
-        second_col, second_name, second_tab = "EV_EBITDA", "EV/EBITDA", "🏢 企业倍数 (EV/EBITDA)"
-        display_code = ticker_input
+# ==================== 模式 1：单股深度查询 ====================
+with mode_single:
+    c_in, c_btn = st.columns([3, 1])
+    with c_in:
+        ticker_input = st.text_input("输入单只股票代码", value="AAPL", key="single_ticker").strip().upper()
+    with c_btn:
+        st.write("")
+        st.write("")
+        st.button("查询单股", type="primary", use_container_width=True)
 
-    # 顶部核心指标总览（4 列并排）
-    col1, col2, col3, col4 = st.columns(4)
+    if ticker_input:
+        a_code = parse_a_share_code(ticker_input)
 
-    if pe_df is not None:
-        cur_pe = pe_df["PE"].iloc[-1]
-        pct_pe = (pe_df["PE"] < cur_pe).mean() * 100
-        col1.metric("当前 PE (TTM)", f"{cur_pe:.2f}")
-        col2.metric("PE 历史分位", f"{pct_pe:.1f}%", get_status_label(pct_pe).split("（")[0])
-    else:
-        col1.metric("当前 PE (TTM)", "N/A")
-        col2.metric("PE 历史分位", "N/A")
-
-    if second_df is not None:
-        cur_sec = second_df[second_col].iloc[-1]
-        pct_sec = (second_df[second_col] < cur_sec).mean() * 100
-        col3.metric(f"当前 {second_name}", f"{cur_sec:.2f}")
-        col4.metric(f"{second_name} 历史分位", f"{pct_sec:.1f}%", get_status_label(pct_sec).split("（")[0])
-    else:
-        col3.metric(f"当前 {second_name}", "N/A")
-        col4.metric(f"{second_name} 历史分位", "N/A")
-
-    # 双标签页展示详细曲线
-    tab1, tab2 = st.tabs(["📊 市盈率 (PE TTM)", second_tab])
-
-    with tab1:
-        if pe_err:
-            st.warning(pe_err)
+        if a_code:
+            with st.spinner(f"正在通过 AkShare 拉取 A 股 {a_code} 近 {years} 年估值数据..."):
+                pe_df, second_df, pe_err, second_err = get_a_share_valuation(a_code, years)
+            second_col, second_name, second_tab = "PB", "市净率 (PB)", "📘 市净率 (PB)"
+            display_code = f"A股 {a_code}"
         else:
-            p50_pe = pe_df["PE"].quantile(0.50)
-            st.info(
-                f"**PE 结论**：{display_code} 当前市盈率为 **{cur_pe:.2f}**（中位数 {p50_pe:.2f}），"
-                f"高于统计区间内 **{pct_pe:.1f}%** 的交易日，处于 {get_status_label(pct_pe)}。"
-            )
-            fig_pe = plot_valuation_chart(
-                pe_df, "PE", f"{display_code} 历史市盈率 (PE TTM) 走势", "PE (TTM)", "#1a73e8"
-            )
-            st.plotly_chart(fig_pe, use_container_width=True)
+            with st.spinner(f"正在通过 Yahoo Finance 拉取 {ticker_input} 历史行情与财报数据..."):
+                pe_df, second_df, pe_err, second_err = get_global_valuation(ticker_input, years)
+            second_col, second_name, second_tab = "EV_EBITDA", "EV/EBITDA", "🏢 企业倍数 (EV/EBITDA)"
+            display_code = ticker_input
 
-    with tab2:
-        if second_err:
-            st.warning(second_err)
+        col1, col2, col3, col4 = st.columns(4)
+
+        if pe_df is not None:
+            cur_pe = pe_df["PE"].iloc[-1]
+            pct_pe = (pe_df["PE"] < cur_pe).mean() * 100
+            col1.metric("当前 PE (TTM)", f"{cur_pe:.2f}")
+            col2.metric("PE 历史分位", f"{pct_pe:.1f}%", get_status_label(pct_pe).split("（")[0])
         else:
-            p50_sec = second_df[second_col].quantile(0.50)
-            st.info(
-                f"**{second_name} 结论**：{display_code} 当前 {second_name} 为 **{cur_sec:.2f}**（中位数 {p50_sec:.2f}），"
-                f"高于统计区间内 **{pct_sec:.1f}%** 的交易日，处于 {get_status_label(pct_sec)}。"
+            col1.metric("当前 PE (TTM)", "N/A")
+            col2.metric("PE 历史分位", "N/A")
+
+        if second_df is not None:
+            cur_sec = second_df[second_col].iloc[-1]
+            pct_sec = (second_df[second_col] < cur_sec).mean() * 100
+            col3.metric(f"当前 {second_name}", f"{cur_sec:.2f}")
+            col4.metric(f"{second_name} 历史分位", f"{pct_sec:.1f}%", get_status_label(pct_sec).split("（")[0])
+        else:
+            col3.metric(f"当前 {second_name}", "N/A")
+            col4.metric(f"{second_name} 历史分位", "N/A")
+
+        tab1, tab2 = st.tabs(["📊 市盈率 (PE TTM)", second_tab])
+
+        with tab1:
+            if pe_err:
+                st.warning(pe_err)
+            else:
+                p50_pe = pe_df["PE"].quantile(0.50)
+                st.info(
+                    f"**PE 结论**：{display_code} 当前市盈率为 **{cur_pe:.2f}**（中位数 {p50_pe:.2f}），"
+                    f"高于统计区间内 **{pct_pe:.1f}%** 的交易日，处于 {get_status_label(pct_pe)}。"
+                )
+                fig_pe = plot_valuation_chart(
+                    pe_df, "PE", f"{display_code} 历史市盈率 (PE TTM) 走势", "PE (TTM)", "#1a73e8"
+                )
+                st.plotly_chart(fig_pe, use_container_width=True)
+
+        with tab2:
+            if second_err:
+                st.warning(second_err)
+            else:
+                p50_sec = second_df[second_col].quantile(0.50)
+                st.info(
+                    f"**{second_name} 结论**：{display_code} 当前 {second_name} 为 **{cur_sec:.2f}**（中位数 {p50_sec:.2f}），"
+                    f"高于统计区间内 **{pct_sec:.1f}%** 的交易日，处于 {get_status_label(pct_sec)}。"
+                )
+                fig_sec = plot_valuation_chart(
+                    second_df, second_col, f"{display_code} 历史 {second_name} 走势", second_name, "#0f9d58"
+                )
+                st.plotly_chart(fig_sec, use_container_width=True)
+
+# ==================== 模式 2：自选股池批量扫描 ====================
+with mode_batch:
+    st.markdown("输入多只股票代码（用**逗号、空格或换行**分隔均可），一键横向对比估值分位：")
+    default_watchlist = "GOOG, MSFT, NVDA, AVGO, 0700.HK, 600519"
+    watchlist_text = st.text_area(
+        "自选股代码列表",
+        value=default_watchlist,
+        height=100,
+        help="支持混排输入美股、港股和 A 股代码，建议单次不超过 20 只以防接口限流。"
+    )
+
+    if st.button("🚀 开始批量扫描", type="primary"):
+        # 按逗号、中文逗号、空格、换行拆分并去重
+        raw_list = re.split(r"[,，\s]+", watchlist_text.strip().upper())
+        tickers = list(dict.fromkeys([t for t in raw_list if t]))
+
+        if not tickers:
+            st.warning("请至少输入一个股票代码。")
+        else:
+            results = []
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+
+            for idx, sym in enumerate(tickers):
+                status_text.text(f"正在扫描 ({idx + 1}/{len(tickers)})：{sym} ...")
+                a_code = parse_a_share_code(sym)
+
+                if a_code:
+                    pe_df, sec_df, pe_err, sec_err = get_a_share_valuation(a_code, years)
+                    market = "A股"
+                    sec_col = "PB"
+                    sec_type = "PB"
+                else:
+                    pe_df, sec_df, pe_err, sec_err = get_global_valuation(sym, years)
+                    market = "港股" if sym.endswith(".HK") else "美股/其他"
+                    sec_col = "EV_EBITDA"
+                    sec_type = "EV/EBITDA"
+
+                row = {
+                    "股票代码": sym,
+                    "市场": market,
+                    "当前 PE": round(pe_df["PE"].iloc[-1], 2) if pe_df is not None else None,
+                    "PE 分位(%)": round((pe_df["PE"] < pe_df["PE"].iloc[-1]).mean() * 100, 1) if pe_df is not None else None,
+                    "辅助指标": sec_type,
+                    "辅助指标值": round(sec_df[sec_col].iloc[-1], 2) if sec_df is not None else None,
+                    "辅助分位(%)": round((sec_df[sec_col] < sec_df[sec_col].iloc[-1]).mean() * 100, 1) if sec_df is not None else None,
+                    "PE 估值判断": get_status_label((pe_df["PE"] < pe_df["PE"].iloc[-1]).mean() * 100).split("（")[0] if pe_df is not None else "—",
+                    "备注": pe_err if pe_err else (sec_err if sec_err else "正常")
+                }
+                results.append(row)
+                progress_bar.progress((idx + 1) / len(tickers))
+
+            status_text.text(f"✅ 扫描完成！共处理 {len(tickers)} 只标的。")
+            res_df = pd.DataFrame(results)
+
+            # 默认按 PE 分位从小到大排序（最便宜的排在最前，缺失值放最后）
+            res_df = res_df.sort_values(by="PE 分位(%)", ascending=True, na_position="last").reset_index(drop=True)
+
+            st.dataframe(
+                res_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "当前 PE": st.column_config.NumberColumn(format="%.2f"),
+                    "PE 分位(%)": st.column_config.ProgressColumn(
+                        "PE 分位(%)", min_value=0, max_value=100, format="%.1f%%"
+                    ),
+                    "辅助指标值": st.column_config.NumberColumn(format="%.2f"),
+                    "辅助分位(%)": st.column_config.ProgressColumn(
+                        "辅助分位(%)", min_value=0, max_value=100, format="%.1f%%"
+                    ),
+                }
             )
-            fig_sec = plot_valuation_chart(
-                second_df, second_col, f"{display_code} 历史 {second_name} 走势", second_name, "#0f9d58"
+
+            # 提供 CSV 导出功能
+            csv_data = res_df.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                label="📥 导出扫描结果为 CSV",
+                data=csv_data,
+                file_name="watchlist_valuation_scan.csv",
+                mime="text/csv"
             )
-            st.plotly_chart(fig_sec, use_container_width=True)
