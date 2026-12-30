@@ -47,7 +47,7 @@ def extract_series(df, candidate_keys):
 
 @st.cache_data(ttl=3600)
 def get_a_share_valuation(code, period_years):
-    """通过 AkShare 百度股市通接口获取 A 股历史 PE(TTM) 与 PB"""
+    """通过 AkShare 百度股市通接口获取 A 股历史 PE(TTM) 与 PB（暂不含前瞻 PE）"""
     cutoff = pd.Timestamp.now().normalize() - pd.DateOffset(years=period_years)
 
     def fetch_baidu_metric(indicator_name, col_name, max_val):
@@ -72,20 +72,31 @@ def get_a_share_valuation(code, period_years):
 
     pe_df, pe_err = fetch_baidu_metric("市盈率(TTM)", "PE", 300)
     pb_df, pb_err = fetch_baidu_metric("市净率", "PB", 100)
-    return pe_df, pb_df, pe_err, pb_err
+    return pe_df, pb_df, pe_err, pb_err, None
 
 
 @st.cache_data(ttl=3600)
 def get_global_valuation(symbol, period_years):
-    """通过 Yahoo Finance 获取美股/港股历史 PE(TTM) 与 EV/EBITDA"""
+    """通过 Yahoo Finance 获取美股/港股历史 PE(TTM)、EV/EBITDA 及当前前瞻 PE"""
     try:
         stock = yf.Ticker(symbol)
         hist = stock.history(period=f"{period_years}y")
     except Exception as e:
-        return None, None, f"行情拉取失败：{e}", None
+        return None, None, f"行情拉取失败：{e}", None, None
 
     if hist.empty:
-        return None, None, "未找到历史行情，请检查代码", None
+        return None, None, "未找到历史行情，请检查代码", None, None
+
+    # 提取当前前瞻 PE (Forward PE)
+    forward_pe = None
+    try:
+        info = stock.info
+        if isinstance(info, dict):
+            val = info.get("forwardPE")
+            if isinstance(val, (int, float)) and 0 < val < 500:
+                forward_pe = float(val)
+    except Exception:
+        forward_pe = None
 
     price_df = hist[["Close"]].copy()
     price_df.index = pd.to_datetime(price_df.index).tz_localize(None).astype("datetime64[ns]")
@@ -176,7 +187,7 @@ def get_global_valuation(symbol, period_years):
             else:
                 ev_df = merged_ev
 
-    return pe_df, ev_df, pe_err, ev_err
+    return pe_df, ev_df, pe_err, ev_err, forward_pe
 
 
 def get_status_label(pct):
@@ -230,34 +241,46 @@ with mode_single:
 
         if a_code:
             with st.spinner(f"正在通过 AkShare 拉取 A 股 {a_code} 近 {years} 年估值数据..."):
-                pe_df, second_df, pe_err, second_err = get_a_share_valuation(a_code, years)
+                pe_df, second_df, pe_err, second_err, forward_pe = get_a_share_valuation(a_code, years)
             second_col, second_name, second_tab = "PB", "市净率 (PB)", "📘 市净率 (PB)"
             display_code = f"A股 {a_code}"
         else:
             with st.spinner(f"正在通过 Yahoo Finance 拉取 {ticker_input} 历史行情与财报数据..."):
-                pe_df, second_df, pe_err, second_err = get_global_valuation(ticker_input, years)
+                pe_df, second_df, pe_err, second_err, forward_pe = get_global_valuation(ticker_input, years)
             second_col, second_name, second_tab = "EV_EBITDA", "EV/EBITDA", "🏢 企业倍数 (EV/EBITDA)"
             display_code = ticker_input
 
-        col1, col2, col3, col4 = st.columns(4)
+        # 顶部核心指标总览（5 列并排）
+        col1, col2, col3, col4, col5 = st.columns(5)
 
+        cur_pe = None
         if pe_df is not None:
             cur_pe = pe_df["PE"].iloc[-1]
             pct_pe = (pe_df["PE"] < cur_pe).mean() * 100
             col1.metric("当前 PE (TTM)", f"{cur_pe:.2f}")
-            col2.metric("PE 历史分位", f"{pct_pe:.1f}%", get_status_label(pct_pe).split("（")[0])
+            col3.metric("PE 历史分位", f"{pct_pe:.1f}%", get_status_label(pct_pe).split("（")[0])
         else:
             col1.metric("当前 PE (TTM)", "N/A")
-            col2.metric("PE 历史分位", "N/A")
+            col3.metric("PE 历史分位", "N/A")
+
+        # 新增：当前前瞻 PE 卡片
+        if forward_pe is not None:
+            if cur_pe is not None and cur_pe > 0:
+                diff_pct = (forward_pe - cur_pe) / cur_pe * 100
+                col2.metric("当前前瞻 PE", f"{forward_pe:.2f}", f"较 TTM {diff_pct:+.1f}%", delta_color="inverse")
+            else:
+                col2.metric("当前前瞻 PE", f"{forward_pe:.2f}")
+        else:
+            col2.metric("当前前瞻 PE", "N/A", help="A 股数据源暂不提供前瞻 PE，美股/港股由 Yahoo Finance 提供")
 
         if second_df is not None:
             cur_sec = second_df[second_col].iloc[-1]
             pct_sec = (second_df[second_col] < cur_sec).mean() * 100
-            col3.metric(f"当前 {second_name}", f"{cur_sec:.2f}")
-            col4.metric(f"{second_name} 历史分位", f"{pct_sec:.1f}%", get_status_label(pct_sec).split("（")[0])
+            col4.metric(f"当前 {second_name}", f"{cur_sec:.2f}")
+            col5.metric(f"{second_name} 历史分位", f"{pct_sec:.1f}%", get_status_label(pct_sec).split("（")[0])
         else:
-            col3.metric(f"当前 {second_name}", "N/A")
-            col4.metric(f"{second_name} 历史分位", "N/A")
+            col4.metric(f"当前 {second_name}", "N/A")
+            col5.metric(f"{second_name} 历史分位", "N/A")
 
         tab1, tab2 = st.tabs(["📊 市盈率 (PE TTM)", second_tab])
 
@@ -266,8 +289,9 @@ with mode_single:
                 st.warning(pe_err)
             else:
                 p50_pe = pe_df["PE"].quantile(0.50)
+                fwd_note = f"；当前**前瞻 PE 为 {forward_pe:.2f}**" if forward_pe is not None else ""
                 st.info(
-                    f"**PE 结论**：{display_code} 当前市盈率为 **{cur_pe:.2f}**（中位数 {p50_pe:.2f}），"
+                    f"**PE 结论**：{display_code} 当前市盈率 (TTM) 为 **{cur_pe:.2f}**（中位数 {p50_pe:.2f}）{fwd_note}，"
                     f"高于统计区间内 **{pct_pe:.1f}%** 的交易日，处于 {get_status_label(pct_pe)}。"
                 )
                 fig_pe = plot_valuation_chart(
@@ -301,7 +325,6 @@ with mode_batch:
     )
 
     if st.button("🚀 开始批量扫描", type="primary"):
-        # 按逗号、中文逗号、空格、换行拆分并去重
         raw_list = re.split(r"[,，\s]+", watchlist_text.strip().upper())
         tickers = list(dict.fromkeys([t for t in raw_list if t]))
 
@@ -317,12 +340,12 @@ with mode_batch:
                 a_code = parse_a_share_code(sym)
 
                 if a_code:
-                    pe_df, sec_df, pe_err, sec_err = get_a_share_valuation(a_code, years)
+                    pe_df, sec_df, pe_err, sec_err, fwd_pe = get_a_share_valuation(a_code, years)
                     market = "A股"
                     sec_col = "PB"
                     sec_type = "PB"
                 else:
-                    pe_df, sec_df, pe_err, sec_err = get_global_valuation(sym, years)
+                    pe_df, sec_df, pe_err, sec_err, fwd_pe = get_global_valuation(sym, years)
                     market = "港股" if sym.endswith(".HK") else "美股/其他"
                     sec_col = "EV_EBITDA"
                     sec_type = "EV/EBITDA"
@@ -331,6 +354,7 @@ with mode_batch:
                     "股票代码": sym,
                     "市场": market,
                     "当前 PE": round(pe_df["PE"].iloc[-1], 2) if pe_df is not None else None,
+                    "前瞻 PE": round(fwd_pe, 2) if fwd_pe is not None else None,
                     "PE 分位(%)": round((pe_df["PE"] < pe_df["PE"].iloc[-1]).mean() * 100, 1) if pe_df is not None else None,
                     "辅助指标": sec_type,
                     "辅助指标值": round(sec_df[sec_col].iloc[-1], 2) if sec_df is not None else None,
@@ -353,6 +377,7 @@ with mode_batch:
                 hide_index=True,
                 column_config={
                     "当前 PE": st.column_config.NumberColumn(format="%.2f"),
+                    "前瞻 PE": st.column_config.NumberColumn(format="%.2f"),
                     "PE 分位(%)": st.column_config.ProgressColumn(
                         "PE 分位(%)", min_value=0, max_value=100, format="%.1f%%"
                     ),
